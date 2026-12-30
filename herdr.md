@@ -146,6 +146,39 @@ Opus · workenv_setting · 5h 37% · 7d 22%
 
 表示内容は、モデル、現在のディレクトリ名、5 時間枠と 7 日枠の使用率(セッションに利用枠の情報が来るまで枠の部分は出ない)。独自のステータスラインを設定すると、Claude Code は `esc to interrupt` などフッターのキーヒントの大半を表示しなくなる。スクリプトは標準入力以外は何も読まず、書き込むのは `~/.cache/herdr/claude-rate-limits.json`(`observed_at` と `5h` / `week` の枠のみ。トークンやプロンプトは含まない)だけ。`rate_limits` を含まない JSON(API キーでのログイン時や、最初のレスポンスの前)ではファイルを変更しない。Claude Code は `resets_at` を過ぎた枠を送らなくなるが、スクリプトは過去の `resets_at` のままキャッシュの枠を残すので、タブバーにはその枠が `?` ではなく `0%` と表示される。
 
+### Rex で使う(agent_statusline.py)
+
+Rex には、好きな文字を出せるステータスバーがない(2026-12-30 に Rex の文書と 1.1.0-preview.4 の API で確認)。タブバーとサイドバーに出していた内容は、Claude Code のステータスラインに出す。`claude_statusline.py` の代わりに `agent_statusline.py` を実行させる。`CC` の記録も続くので、Herdr の `CC` も今までどおり出る(新しい応答があったときだけ記録する)。
+
+```bash
+cp scripts/agent_statusline.py scripts/claude_statusline.py scripts/herdr_status.py ~/.config/herdr/scripts/
+```
+
+```json
+"statusLine": {
+  "type": "command",
+  "command": "python3 ~/.config/herdr/scripts/agent_statusline.py",
+  "refreshInterval": 10
+}
+```
+
+```text
+Opus · app · ctx ███░░░░░ 37% (74.0K) · 計 12.3M · WS 45.6M
+CPU 24% · MEM 41% · CC 5h 10% ↻14:30 週 3% ↻1/6 · CX 5h 0% 週 0%
+```
+
+- `ctx`: コンテキストの使用率。100% で Claude Code が自動でコンパクトする。60% で黄色、80% で赤になり、`/compact か新しいセッションへ` と出る
+- `計`: このセッションで処理した累計トークン(キャッシュ入力を含み、サブエージェントの分は含まない。料金ではない)。`WS`: 同じ Rex セッションで開いている Claude Code の合計。2 つ以上のときだけ出る
+- `↻`: 枠が戻る時刻か日付。`~` は 30 分より古い値
+- ペインが狭いと、項目の間で折り返す。CPU、メモリ、利用枠は 8 秒間、全セッションで同じ値を使う。記録の場所は `~/.cache/agent-statusline/`
+
+Codex は自前のステータスラインに出す(`~/.codex/config.toml`):
+
+```toml
+[tui]
+status_line = ["model-with-reasoning", "context-used", "used-tokens", "five-hour-limit", "weekly-limit"]
+```
+
 ### タブバーの文字色
 
 Herdr 0.9.1 は `type = "command"` の出力から ANSI エスケープを取り除くので、スクリプトは素のテキストを出力するしかなく、値に色を付けられない。右側の文字色はテーマのトークン `overlay1` で決まる(nord のデフォルトは `#646e82` で、暗い背景では読みにくい)。明るくするには、`~/.config/herdr/config.toml` に次を手で追加して `herdr server reload-config` を実行する:
