@@ -18,9 +18,9 @@ must be in the same directory. Bad or partial input still prints what it can.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
-import subprocess
 import sys
 import time
 import unicodedata
@@ -52,6 +52,18 @@ def colored(percent: float) -> str:
     return RED if percent >= FULL else YELLOW if percent >= WARN else GREEN
 
 
+def number(value: Any) -> float | None:
+    value = herdr_status.number(value)
+    return value if value is not None and math.isfinite(value) else None
+
+
+def store(path: Path, value: dict[str, Any]) -> None:
+    try:
+        herdr_status.write_json(path, value)
+    except OSError:
+        pass  # a full disk: the line is still worth showing
+
+
 def tokens(value: int) -> str:
     return herdr_status.format_tokens(value).removesuffix(" tok")
 
@@ -62,15 +74,21 @@ def dig(data: Any, *keys: str) -> Any:
     return data
 
 
+def names(data: Any) -> list[str]:
+    """The model and the directory, without control characters: a directory may be called anything."""
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", claude_statusline.status_text(data, {}))
+    return [text] if text else []
+
+
 def context_item(data: Any) -> str:
-    percent = herdr_status.number(dig(data, "context_window", "used_percentage"))
+    percent = number(dig(data, "context_window", "used_percentage"))
     if percent is None:
         return "ctx --"  # before the first answer, and right after /compact
     filled = max(0, min(8, round(percent / 12.5)))
-    used = herdr_status.number(dig(data, "context_window", "total_input_tokens"))
+    used = number(dig(data, "context_window", "total_input_tokens"))
     size = f" ({tokens(int(used))})" if used else ""
-    hint = " /compact か新しいセッションへ" if percent >= FULL else ""
-    return f"ctx {colored(percent)}{'█' * filled}{'░' * (8 - filled)} {round(percent)}%{RESET}{size}{RED}{hint}{RESET if hint else ''}"
+    hint = f" {RED}/compact か新しいセッションへ{RESET}" if percent >= FULL else ""
+    return f"ctx {colored(percent)}{'█' * filled}{'░' * (8 - filled)} {round(percent)}%{RESET}{size}{hint}"
 
 
 def rex_session() -> str:
@@ -84,30 +102,42 @@ def rex_session() -> str:
 
 
 def session_items(data: Any, now: float) -> list[str]:
-    """This session's tokens, and those of all sessions open in the same Rex session."""
+    """This session's tokens, and those of all sessions open in the same Rex session. Also keeps the limits it was told.
+
+    An open session that does nothing sends its last limits again every time. Only after a new answer are they news.
+    """
+    windows = claude_statusline.extract_windows(data)
     session, transcript = dig(data, "session_id"), dig(data, "transcript_path")
     if not isinstance(session, str) or not re.fullmatch(r"[\w-]+", session) or not isinstance(transcript, str):
+        claude_statusline.save_limits(windows, now)
         return []
     path = CACHE / "sessions" / f"{session}.json"
     state = load(path)
     try:
         total = herdr_status.update_session_usage(Path(transcript), "claude", state, time.monotonic() + READ_SECONDS)
-        unread = Path(transcript).stat().st_size - state["sessions"][transcript]["offset"] > 1 << 20
+        unread = Path(transcript).stat().st_size - state["sessions"][str(Path(transcript))]["offset"] > 1 << 20
     except OSError:
         return []  # no transcript yet
     place = rex_session()
-    state.update(total=total, place=place, seen_at=now)
-    herdr_status.write_json(path, state)
+    news = (state.get("total"), state.get("windows")) != (total, windows)
+    state.update(total=total, place=place, windows=windows)
+    store(path, state)
+    if news:
+        try:
+            claude_statusline.save_limits(dict(windows), now)
+        except OSError:
+            pass
     items = [f"計 {tokens(total)}{'+' if unread else ''}"]
     others = []
-    for other in path.parent.glob("*.json"):
+    for other in path.parent.glob("*"):
+        whole = other.suffix == ".json"  # else what a run that was stopped left behind
         try:
             age = now - other.stat().st_mtime
-            if age > KEEP_SECONDS:
+            if age > (KEEP_SECONDS if whole else 3600):
                 other.unlink()
         except OSError:
             continue
-        if other != path and place and age <= OPEN_SECONDS:
+        if whole and other != path and place and age <= OPEN_SECONDS:
             record = load(other)
             if record.get("place") == place:
                 others.append(int(record.get("total") or 0))
@@ -117,29 +147,32 @@ def session_items(data: Any, now: float) -> list[str]:
 
 
 def reset_text(at: float, now: float) -> str:
-    when = datetime.fromtimestamp(at)
+    try:
+        when = datetime.fromtimestamp(at)
+    except (OverflowError, OSError, ValueError):
+        return ""
     return f" {DIM}↻{when:%H:%M}{RESET}" if at - now < 86400 else f" {DIM}↻{when.month}/{when.day}{RESET}"
 
 
 def limit_items(label: str, reading: Any, now: float) -> list[str]:
     if not isinstance(reading, dict) or reading.get("hidden") is True:
         return []
-    observed = herdr_status.number(reading.get("observed_at"))
+    observed = number(reading.get("observed_at"))
     old = "~" if observed is None or now - observed > herdr_status.LIMIT_STALE_SECONDS else ""
     items = []
     for slot, name in (("5h", "5h"), ("week", "週")):
-        used = herdr_status.number(dig(reading, "windows", slot, "used_percent"))
+        used = number(dig(reading, "windows", slot, "used_percent"))
         if used is None:
             continue
-        resets = herdr_status.number(dig(reading, "windows", slot, "resets_at"))
+        resets = number(dig(reading, "windows", slot, "resets_at"))
         if resets is not None and not old and now - resets > 86400:
             continue  # claude_statusline.py keeps a window that Claude Code sends no more
         if resets is not None and resets <= now:
             used, resets = 0, None
         items.append(f"{name} {colored(used)}{old}{round(used)}%{RESET}{reset_text(resets, now) if resets else ''}")
-    used, limit = herdr_status.number(reading.get("used")), herdr_status.number(reading.get("limit"))
+    used, limit = number(reading.get("used")), number(reading.get("limit"))
     if used is not None and limit:
-        resets = herdr_status.number(reading.get("resets_at"))
+        resets = number(reading.get("resets_at"))
         if resets is not None and resets <= now:
             used, resets = 0, None
         items.append(f"{colored(used * 100 / limit)}{old}{round(used)}/{round(limit)}{RESET}"
@@ -151,7 +184,7 @@ def machine_items(now: float) -> list[str]:
     """CPU, memory and the limits of every installed tool."""
     path = CACHE / "machine.json"
     state = load(path)
-    if not 0 <= now - (herdr_status.number(state.get("read_at")) or 0) < MACHINE_SECONDS:
+    if not 0 <= now - (number(state.get("read_at")) or 0) < MACHINE_SECONDS:
         limits = state.get("limits") if isinstance(state.get("limits"), dict) else {}
         for provider in herdr_status.installed_limit_providers():
             try:
@@ -159,12 +192,12 @@ def machine_items(now: float) -> list[str]:
             except Exception:  # one tool's log must not take the line away
                 pass
         state = {"read_at": now, "cpu": herdr_status.cpu_percent(), "memory": herdr_status.memory_percent(), "limits": limits}
-        herdr_status.write_json(path, state)
+        store(path, state)
     items = []
     for name, key in (("CPU", "cpu"), ("MEM", "memory")):
-        value = herdr_status.number(state.get(key))
+        value = number(state.get(key))
         items.append(f"{name} ?" if value is None else f"{name} {colored(value)}{round(value)}%{RESET}")
-    limits = state["limits"]
+    limits = state.get("limits") if isinstance(state.get("limits"), dict) else {}
     # this session's own first
     for label in sorted(limits, key=lambda label: label != "CC"):
         items += limit_items(label, limits[label], now)
@@ -191,20 +224,22 @@ def main() -> int:
         data = json.loads(sys.stdin.read() or "null")
     except (OSError, ValueError):
         data = None
-    windows = claude_statusline.extract_windows(data)
     try:
         columns = int(os.environ.get("COLUMNS") or 0) or 200
     except ValueError:
         columns = 200
-    first = [part for part in claude_statusline.status_text(data, {}).split(" · ") if part] + [context_item(data)]
     rows = []
-    for parts in (lambda: claude_statusline.save_limits(dict(windows), now) or [],
-                  lambda: wrap(first + session_items(data, now), columns - 2),
-                  lambda: wrap(machine_items(now), columns - 2)):
-        try:
-            rows += parts()
-        except (OSError, subprocess.SubprocessError):
-            continue
+    # what one part cannot read must not take the others away
+    for parts in ((lambda: names(data), lambda: [context_item(data)], lambda: session_items(data, now)),
+                  (lambda: machine_items(now),)):
+        items: list[str] = []
+        for part in parts:
+            try:
+                items += part()
+            except Exception:
+                continue
+        rows += wrap(items, columns - 4)  # Claude Code cuts a line that is wider
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print("\n".join(rows))
     return 0
 

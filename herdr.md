@@ -148,7 +148,7 @@ Opus · workenv_setting · 5h 37% · 7d 22%
 
 ### Rex で使う(agent_statusline.py)
 
-Rex には、好きな文字を出せるステータスバーがない(2026-12-30 に Rex の文書と 1.1.0-preview.4 の API で確認)。タブバーとサイドバーに出していた内容は、Claude Code のステータスラインに出す。`claude_statusline.py` の代わりに `agent_statusline.py` を実行させる。`CC` の記録も続くので、Herdr の表示は変わらない。
+Rex には、好きな文字を出せるステータスバーがない(2026-12-30 に Rex の文書と 1.1.0-preview.4 の API で確認)。タブバーとサイドバーに出していた内容は、Claude Code のステータスラインに出す。`claude_statusline.py` の代わりに `agent_statusline.py` を実行させる。`CC` の記録も続くので、Herdr の `CC` も今までどおり出る(新しい応答があったときだけ記録する)。
 
 ```bash
 cp scripts/agent_statusline.py scripts/claude_statusline.py scripts/herdr_status.py ~/.config/herdr/scripts/
@@ -168,7 +168,7 @@ CPU 24% · MEM 41% · CC 5h 10% ↻14:30 週 3% ↻1/6 · CX 5h 0% 週 0%
 ```
 
 - `ctx`: コンテキストの使用率。100% で Claude Code が自動でコンパクトする。60% で黄色、80% で赤になり、`/compact か新しいセッションへ` と出る
-- `計`: このセッションで処理した累計トークン(キャッシュ入力を含む。料金ではない)。`WS`: 同じ Rex セッションで開いている Claude Code の合計。2 つ以上のときだけ出る
+- `計`: このセッションで処理した累計トークン(キャッシュ入力を含み、サブエージェントの分は含まない。料金ではない)。`WS`: 同じ Rex セッションで開いている Claude Code の合計。2 つ以上のときだけ出る
 - `↻`: 枠が戻る時刻か日付。`~` は 30 分より古い値
 - ペインが狭いと、項目の間で折り返す。CPU、メモリ、利用枠は 8 秒間、全セッションで同じ値を使う。記録の場所は `~/.cache/agent-statusline/`
 

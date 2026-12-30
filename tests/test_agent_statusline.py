@@ -51,6 +51,7 @@ class AgentStatuslineTests(unittest.TestCase):
         self.assertEqual(rows[0], "Opus · app · ctx ███░░░░░ 37% (74.0K) · 計 1.5K")
         self.assertRegex(rows[1], r"^CPU 24% · MEM 41% · CC 5h 10% ↻\d\d:\d\d 週 85% ↻\d+/\d+$")
         self.assertIn("\033[31m85%", self.raw)
+        self.assertIn("(74.0K) · 計 1.5K\n", self.raw)  # in no color
         self.assertEqual(len(rows), 2)
 
     def test_a_context_that_is_nearly_full_says_what_to_do(self):
@@ -73,8 +74,50 @@ class AgentStatuslineTests(unittest.TestCase):
             "5h": {"used_percent": 10, "resets_at": self.now - 9 * 86400}, "week": {"used_percent": 3, "resets_at": None}}}))
         self.assertTrue(self.run_it(self.data())[1].endswith("CC 週 3%"))
 
+    def test_a_session_that_does_nothing_does_not_write_its_old_limits_again(self):
+        def limits(percent):
+            return {"seven_day": {"used_percentage": percent, "resets_at": int(self.now) + 5 * 86400}}
+        idle, busy = self.data("idle", rate_limits=limits(10)), self.data("busy", rate_limits=limits(60))
+        self.run_it(idle)
+        self.run_it(busy)
+        (self.root / ".cache/agent-statusline/machine.json").unlink()  # read again
+        self.assertIn("週 60%", self.run_it(idle)[1])
+        # a new answer is news, also with the same percentage
+        cache = self.root / ".cache/herdr/claude-rate-limits.json"
+        before = json.loads(cache.read_text())["observed_at"]
+        with open(busy["transcript_path"], "a") as f:
+            f.write(json.dumps({"message": {"id": "n", "usage": {"input_tokens": 7}}}) + "\n")
+        self.run_it(busy)
+        self.assertGreater(json.loads(cache.read_text())["observed_at"], before)
+
+    def test_strange_input_and_caches_leave_the_rest_of_the_line(self):
+        far = {"seven_day": {"used_percentage": 5, "resets_at": int(self.now) * 1000}}
+        self.assertIn("週 5%", self.run_it(self.data(rate_limits=far))[1])
+        self.assertIn("ctx --", self.run_it(json.dumps(self.data()).replace(": 37", ": NaN"))[0])
+        data = self.data()
+        data["workspace"]["current_dir"] = "/x/a\nb\x1b]0;T\x07\ud800"
+        self.assertEqual(len(self.run_it(data)), 2)
+        self.assertNotIn("\x1b]", self.raw)
+        data = self.data()
+        data["transcript_path"] = data["transcript_path"].replace("/one", "//one")
+        self.assertIn("計 1.5K", self.run_it(data)[0])
+        cache = self.root / ".cache/agent-statusline"
+        for text in ("[]", '{"sessions": 3, "total": "x"}', '{"read_at": %f}' % (time.time() + 1), "{"):
+            (cache / "machine.json").write_text(text)
+            (cache / "sessions/one.json").write_text(text)
+            rows = self.run_it(self.data())
+            self.assertTrue(rows[0].startswith("Opus · app · ctx") and rows[1].startswith("CPU"), (text, rows))
+
+    def test_what_a_stopped_run_left_is_removed(self):
+        self.run_it(self.data())
+        left = self.root / ".cache/agent-statusline/sessions/one.json.x.tmp"
+        left.write_text("")
+        os.utime(left, (self.now - 7200,) * 2)
+        self.run_it(self.data())
+        self.assertFalse(left.exists())
+
     def test_a_narrow_pane_gets_more_rows_and_bad_input_still_prints(self):
-        rows = self.run_it(self.data(), columns=36)
+        rows = self.run_it(self.data(), columns=38)
         self.assertEqual(rows[:3], ["Opus · app", "ctx ███░░░░░ 37% (74.0K) · 計 1.5K", "CPU 24% · MEM 41%"])
         for bad in ("not json", "[]", '{"session_id": "../x", "transcript_path": "/none"}', '{"context_window": 3}'):
             self.assertEqual(self.run_it(bad), ["ctx --", "CPU 24% · MEM 41%"], bad)
